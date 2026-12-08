@@ -1,0 +1,147 @@
+package main
+
+import (
+	"agent-obselvable/config"
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/cloudwego/eino-ext/components/model/deepseek"
+	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/components/tool/utils"
+	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/flow/agent/react"
+	"github.com/cloudwego/eino/schema"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// addArgs — параметры инструмента, теги задают JSON-схему для модели.
+type addArgs struct {
+	A int `json:"a" jsonschema:"required" jsonschema_description:"первое слагаемое"`
+	B int `json:"b" jsonschema:"required" jsonschema_description:"второе слагаемое"`
+}
+
+func add(_ context.Context, in addArgs) (int, error) {
+	return in.A + in.B, nil
+}
+
+// initTracer — стандартная инициализация OTel SDK с экспортом в Phoenix по gRPC.
+func initTracer(ctx context.Context) (func(context.Context) error, error) {
+	exp, err := otlptracegrpc.New(ctx,
+		otlptracegrpc.WithEndpoint("localhost:4317"),
+		otlptracegrpc.WithInsecure(), // Phoenix локальный — без TLS
+	)
+	if err != nil {
+		return nil, err
+	}
+	res, err := resource.New(ctx, resource.WithAttributes(
+		semconv.ServiceName("min-react-agent"),
+		attribute.String("openinference.project.name", "min-react-agent"),
+	))
+	if err != nil {
+		return nil, err
+	}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(res))
+	otel.SetTracerProvider(tp)
+	return tp.Shutdown, nil
+}
+
+// newOTelHandler — callback-хендлер Eino: каждый OnStart открывает спан,
+// OnEnd/OnError закрывает. Спаны передаются через context.
+func newOTelHandler() callbacks.Handler {
+	tracer := otel.Tracer("eino-agent")
+	return callbacks.NewHandlerBuilder().
+		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
+			attrs := []attribute.KeyValue{}
+			if info != nil {
+				attrs = append(attrs,
+					attribute.String("eino.component", string(info.Component)),
+					attribute.String("eino.type", info.Type),
+					attribute.String("eino.name", info.Name),
+				)
+			}
+			ctx, span := tracer.Start(ctx, fmt.Sprintf("eino.%s", info.Component), trace.WithAttributes(attrs...))
+			ctx = trace.ContextWithSpan(ctx, span) // сохраняем спан в контекст
+			return ctx
+		}).
+		OnEndFn(func(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput) context.Context {
+			if span := trace.SpanFromContext(ctx); span != nil {
+				span.End()
+			}
+			return ctx
+		}).
+		OnErrorFn(func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+			if span := trace.SpanFromContext(ctx); span != nil {
+				span.SetAttributes(attribute.String("error", err.Error()))
+				span.End()
+			}
+			return ctx
+		}).
+		Build()
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	config := config.Load()
+
+	shutdown, err := initTracer(ctx)
+	if err != nil {
+		log.Fatalf("трейсер: %v", err)
+	}
+	defer shutdown(context.Background())
+
+	// Глобальная регистрация: трейсится любой компонент, включая весь ReAct-цикл.
+	callbacks.AppendGlobalHandlers(newOTelHandler())
+
+	chatModel, err := deepseek.NewChatModel(ctx, &deepseek.ChatModelConfig{
+		APIKey: config.ModelApiKey,
+		Model:  "deepseek-chat",
+	})
+	if err != nil {
+		log.Fatalf("модель: %v", err)
+	}
+
+	addTool, err := utils.InferTool("add", "Складывает два целых числа", add)
+	if err != nil {
+		log.Fatalf("InferTool: %v", err)
+	}
+
+	agent, err := react.NewAgent(ctx, &react.AgentConfig{
+		ToolCallingModel: chatModel,
+		ToolsConfig: compose.ToolsNodeConfig{
+			Tools: []tool.BaseTool{addTool},
+		},
+		MaxStep: 10,
+	})
+	if err != nil {
+		log.Fatalf("агент: %v", err)
+	}
+
+	start := time.Now()
+	resp, err := agent.Generate(ctx, []*schema.Message{
+		schema.SystemMessage("Ты — полезный ассистент. Для арифметики всегда используй инструмент add."),
+		schema.UserMessage("Сколько будет 239 + 615?"),
+	})
+	if err != nil {
+		log.Fatalf("Generate: %v", err)
+	}
+	log.Printf("итоговое время: %v", time.Since(start))
+	fmt.Println("Ответ:", resp.Content)
+	fmt.Println("Ctr+C  for exit")
+
+	<-ctx.Done()
+}
