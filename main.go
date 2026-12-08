@@ -3,6 +3,7 @@ package main
 import (
 	"agent-obselvable/config"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/cloudwego/eino-ext/components/model/deepseek"
 	"github.com/cloudwego/eino/callbacks"
+	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/cloudwego/eino/compose"
@@ -20,6 +22,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -35,6 +38,27 @@ type addArgs struct {
 
 func add(_ context.Context, in addArgs) (int, error) {
 	return in.A + in.B, nil
+}
+
+// convVal сериализует произвольное значение в строку для атрибутов спана.
+func convVal(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
+}
+
+// spanKind — маппинг компонента Eino на тип спана OpenInference.
+func spanKind(c components.Component) string {
+	switch c {
+	case components.ComponentOfChatModel:
+		return "LLM"
+	case components.ComponentOfTool:
+		return "TOOL"
+	default:
+		return "CHAIN"
+	}
 }
 
 // initTracer — стандартная инициализация OTel SDK с экспортом в Phoenix по gRPC.
@@ -65,19 +89,27 @@ func newOTelHandler() callbacks.Handler {
 	return callbacks.NewHandlerBuilder().
 		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
 			attrs := []attribute.KeyValue{}
+			if input != nil {
+				attrs = append(attrs, attribute.String("input.value", convVal(input)))
+			}
 			if info != nil {
 				attrs = append(attrs,
 					attribute.String("eino.component", string(info.Component)),
 					attribute.String("eino.type", info.Type),
 					attribute.String("eino.name", info.Name),
+					attribute.String("openinference.span.kind", spanKind(info.Component)),
 				)
 			}
 			ctx, span := tracer.Start(ctx, fmt.Sprintf("eino.%s", info.Component), trace.WithAttributes(attrs...))
-			ctx = trace.ContextWithSpan(ctx, span) // сохраняем спан в контекст
+			ctx = trace.ContextWithSpan(ctx, span)
 			return ctx
 		}).
 		OnEndFn(func(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput) context.Context {
 			if span := trace.SpanFromContext(ctx); span != nil {
+				if output != nil {
+					span.SetAttributes(attribute.String("output.value", convVal(output)))
+				}
+				span.SetStatus(codes.Ok, "")
 				span.End()
 			}
 			return ctx
@@ -85,6 +117,7 @@ func newOTelHandler() callbacks.Handler {
 		OnErrorFn(func(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
 			if span := trace.SpanFromContext(ctx); span != nil {
 				span.SetAttributes(attribute.String("error", err.Error()))
+				span.SetStatus(codes.Error, err.Error())
 				span.End()
 			}
 			return ctx
