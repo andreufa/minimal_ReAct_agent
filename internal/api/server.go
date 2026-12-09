@@ -19,6 +19,7 @@ type askResponse struct {
 	Answer    string           `json:"answer"`
 	ToolCalls []trace.ToolCall `json:"tool_calls"`
 	Duration  string           `json:"duration"`
+	LatencyMs int64            `json:"latency_ms"`
 }
 
 // Handler возвращает HTTP-обработчик агента: POST /ask.
@@ -50,6 +51,7 @@ func Handler(agent *react.Agent) http.Handler {
 			Answer:    resp.Content,
 			ToolCalls: *trail,
 			Duration:  time.Since(start).String(),
+			LatencyMs: time.Since(start).Milliseconds(),
 		})
 	})
 	return mux

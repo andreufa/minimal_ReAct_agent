@@ -1,9 +1,20 @@
-description: "min-react-agent eval: task + tool correctness"
+description: "min-react-agent eval: task + tool correctness + latency"
 
 providers:
   - id: http
+    label: deepseek-chat
     config:
       url: http://localhost:8080/ask
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        q: "{{prompt}}"
+
+  - id: http
+    label: qwen3.5-2b-local
+    config:
+      url: http://localhost:8081/ask
       method: POST
       headers:
         Content-Type: application/json
@@ -37,3 +48,9 @@ tests:
     assert:
       - type: javascript
         value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.answer.toLowerCase().includes("привет") && d.tool_calls.length === 0'
+
+defaultTest:
+  assert:
+    - type: javascript
+      metric: "Latency < 10s"
+      value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.latency_ms < 10000'

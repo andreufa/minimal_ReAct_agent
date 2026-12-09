@@ -37,8 +37,12 @@ func main() {
 		log.Fatalf("агент: %v", err)
 	}
 
+	addr := fmt.Sprintf(":%d", cfg.Port)
 	go func() {
-		log.Fatal(http.ListenAndServe(":8080", api.Handler(agent)))
+		log.Printf("listening on %s", addr)
+		if err := http.ListenAndServe(addr, api.Handler(agent)); err != nil {
+			log.Fatalf("сервер: %v", err)
+		}
 	}()
 	fmt.Println("Ctrl+C for exit")
 

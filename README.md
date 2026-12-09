@@ -19,3 +19,10 @@ promptfoo --version
 Curl запрос:
     curl -X POST http://localhost:8080/ask -d '{"q":"Сколько будет 2 + 2?"}'
 
+## Запуск promptfoo
+
+promptfoo eval --no-cache
+promptfoo eval --repeat 3 --no-cache  // Каждый кейс прогоняется трижды: видно, стабилен ли агент
+promptfoo view — в веб-интерфейсе откройте любой кейс: там виден полный JSON-ответ с latency_ms, плюс сравнение повторов между собой
+Экспорт: promptfoo eval --repeat 3 --no-cache -o results.json (или -o results.csv)
+
