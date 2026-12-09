@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -39,15 +40,6 @@ type addArgs struct {
 
 func add(_ context.Context, in addArgs) (int, error) {
 	return in.A + in.B, nil
-}
-
-type askRequest struct {
-	Q string `json:"q"`
-}
-
-type askResponse struct {
-	Answer   string `json:"answer"`
-	Duration string `json:"duration"`
 }
 
 // convVal сериализует произвольное значение в строку для атрибутов спана.
@@ -92,6 +84,53 @@ func initTracer(ctx context.Context) (func(context.Context) error, error) {
 	return tp.Shutdown, nil
 }
 
+type askRequest struct {
+	Q string `json:"q"`
+}
+
+type askResponse struct {
+	Answer    string     `json:"answer"`
+	ToolCalls []ToolCall `json:"tool_calls"`
+	Duration  string     `json:"duration"`
+}
+
+type ToolCall struct {
+	Name string `json:"name"`
+	Args string `json:"args"` // JSON-строка с аргументами из CallbackInput
+}
+
+// trailKey — ключ для хранения траектории в context.Context запроса.
+type trailKey struct{}
+
+var mu sync.Mutex // защищает append в слайс конкретного запроса
+
+// ctxTrail достаёт указатель на траекторию из контекста, если он там есть.
+func ctxTrail(ctx context.Context) *[]ToolCall {
+	if t, ok := ctx.Value(trailKey{}).(*[]ToolCall); ok {
+		return t
+	}
+	return nil
+}
+
+func newTrajectoryHandler() callbacks.Handler {
+	return callbacks.NewHandlerBuilder().
+		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, input callbacks.CallbackInput) context.Context {
+			if info != nil && string(info.Component) == "Tool" {
+				args := ""
+				if ci := tool.ConvCallbackInput(input); ci != nil {
+					args = ci.ArgumentsInJSON
+				}
+				if t := ctxTrail(ctx); t != nil {
+					mu.Lock()
+					*t = append(*t, ToolCall{Name: info.Name, Args: args})
+					mu.Unlock()
+				}
+			}
+			return ctx
+		}).
+		Build()
+}
+
 // newOTelHandler — callback-хендлер Eino: каждый OnStart открывает спан,
 // OnEnd/OnError закрывает. Спаны передаются через context.
 func newOTelHandler() callbacks.Handler {
@@ -102,11 +141,15 @@ func newOTelHandler() callbacks.Handler {
 			if input != nil {
 				attrs = append(attrs, attribute.String("input.value", convVal(input)))
 			}
+			name := "eino.unknown"
+			if info != nil {
+				name = fmt.Sprintf("eino.%s", info.Component)
+			}
 			if info != nil {
 				attrs = append(attrs,
 					attribute.String("eino.component", string(info.Component)),
 					attribute.String("eino.type", info.Type),
-					attribute.String("eino.name", info.Name),
+					attribute.String("eino.name", name),
 					attribute.String("openinference.span.kind", spanKind(info.Component)),
 				)
 			}
@@ -142,9 +185,15 @@ func serveAgent(agent *react.Agent) {
 			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+
+		trail := []ToolCall{} // свой буфер на каждый запрос
+		ctx, cancel := context.WithTimeout(
+			context.WithValue(r.Context(), trailKey{}, &trail),
+			30*time.Second,
+		)
 		defer cancel()
 		start := time.Now()
+
 		resp, err := agent.Generate(ctx, []*schema.Message{
 			schema.SystemMessage("Ты — полезный ассистент. Для арифметики всегда используй инструмент add."),
 			schema.UserMessage(req.Q),
@@ -153,8 +202,13 @@ func serveAgent(agent *react.Agent) {
 			http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
 			return
 		}
+
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(askResponse{Answer: resp.Content, Duration: time.Since(start).String()})
+		json.NewEncoder(w).Encode(askResponse{
+			Answer:    resp.Content,
+			ToolCalls: trail,
+			Duration:  time.Since(start).String(),
+		})
 	})
 	http.ListenAndServe(":8080", mux)
 }
@@ -173,6 +227,7 @@ func main() {
 
 	// Глобальная регистрация: трейсится любой компонент, включая весь ReAct-цикл.
 	callbacks.AppendGlobalHandlers(newOTelHandler())
+	callbacks.AppendGlobalHandlers(newTrajectoryHandler())
 
 	chatModel, err := deepseek.NewChatModel(ctx, &deepseek.ChatModelConfig{
 		APIKey: config.ModelApiKey,
@@ -199,7 +254,7 @@ func main() {
 	}
 
 	go serveAgent(agent)
-	fmt.Println("Ctr+C  for exit")
+	fmt.Println("Ctrl+C  for exit")
 
 	<-ctx.Done()
 }

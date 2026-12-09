@@ -1,4 +1,4 @@
-description: "min-react-agent eval"
+description: "min-react-agent eval: task + tool correctness"
 
 providers:
   - id: http
@@ -9,7 +9,6 @@ providers:
         Content-Type: application/json
       body:
         q: "{{prompt}}"
-      transformResponse: json.answer
 
 prompts:
   - "{{prompt}}"
@@ -18,15 +17,23 @@ tests:
   - vars:
       prompt: "Сколько будет 853 + 1?"
     assert:
-      - type: contains
-        value: "854"
+      - type: javascript
+        value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.answer.includes("854") && d.tool_calls.length > 0 && d.tool_calls[0].name === "add"'
+
   - vars:
       prompt: "Сколько будет 100 + 200?"
     assert:
-      - type: contains
-        value: "300"
+      - type: javascript
+        value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.answer.includes("300") && d.tool_calls[0].name === "add" && d.tool_calls[0].args.includes("100") && d.tool_calls[0].args.includes("200")'
+
   - vars:
       prompt: "Сколько будет -5 + 3?"
     assert:
-      - type: contains
-        value: "-2"
+      - type: javascript
+        value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.answer.includes("-2") && d.tool_calls[0].name === "add" && d.tool_calls[0].args.includes("-5")'
+
+  - vars:
+      prompt: "Привет. Как дела?"
+    assert:
+      - type: javascript
+        value: 'const d = (typeof output === "string") ? JSON.parse(output) : output; d.answer.toLowerCase().includes("привет") && d.tool_calls.length === 0'
