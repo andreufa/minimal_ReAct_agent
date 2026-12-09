@@ -1,0 +1,32 @@
+description: "min-react-agent eval"
+
+providers:
+  - id: http
+    config:
+      url: http://localhost:8080/ask
+      method: POST
+      headers:
+        Content-Type: application/json
+      body:
+        q: "{{prompt}}"
+      transformResponse: json.answer
+
+prompts:
+  - "{{prompt}}"
+
+tests:
+  - vars:
+      prompt: "Сколько будет 853 + 1?"
+    assert:
+      - type: contains
+        value: "854"
+  - vars:
+      prompt: "Сколько будет 100 + 200?"
+    assert:
+      - type: contains
+        value: "300"
+  - vars:
+      prompt: "Сколько будет -5 + 3?"
+    assert:
+      - type: contains
+        value: "-2"

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -38,6 +39,15 @@ type addArgs struct {
 
 func add(_ context.Context, in addArgs) (int, error) {
 	return in.A + in.B, nil
+}
+
+type askRequest struct {
+	Q string `json:"q"`
+}
+
+type askResponse struct {
+	Answer   string `json:"answer"`
+	Duration string `json:"duration"`
 }
 
 // convVal сериализует произвольное значение в строку для атрибутов спана.
@@ -124,6 +134,30 @@ func newOTelHandler() callbacks.Handler {
 		}).
 		Build()
 }
+func serveAgent(agent *react.Agent) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ask", func(w http.ResponseWriter, r *http.Request) {
+		var req askRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Q == "" {
+			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		start := time.Now()
+		resp, err := agent.Generate(ctx, []*schema.Message{
+			schema.SystemMessage("Ты — полезный ассистент. Для арифметики всегда используй инструмент add."),
+			schema.UserMessage(req.Q),
+		})
+		if err != nil {
+			http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(askResponse{Answer: resp.Content, Duration: time.Since(start).String()})
+	})
+	http.ListenAndServe(":8080", mux)
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -164,16 +198,7 @@ func main() {
 		log.Fatalf("агент: %v", err)
 	}
 
-	start := time.Now()
-	resp, err := agent.Generate(ctx, []*schema.Message{
-		schema.SystemMessage("Ты — полезный ассистент. Для арифметики всегда используй инструмент add."),
-		schema.UserMessage("Сколько будет 239 + 615?"),
-	})
-	if err != nil {
-		log.Fatalf("Generate: %v", err)
-	}
-	log.Printf("итоговое время: %v", time.Since(start))
-	fmt.Println("Ответ:", resp.Content)
+	go serveAgent(agent)
 	fmt.Println("Ctr+C  for exit")
 
 	<-ctx.Done()
